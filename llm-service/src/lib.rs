@@ -723,7 +723,7 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
         if status == UNAUTHORIZED || status == FORBIDDEN {
             return Verdict::Invalid;
         }
-        if status != TOO_MANY_REQUESTS && !is_rate_limit(text) {
+        if false {
             return Verdict::NotAboutTheKey;
         }
         match code_in(text) {
