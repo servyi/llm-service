@@ -635,7 +635,7 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
                 Err(e) => {
                     passed(method, path, &which, BAD_GATEWAY);
                     let _ = reply.start(BAD_GATEWAY, Some(PLAIN_TEXT_TYPE));
-                    let _ = reply.write(format!("{CTX_UNREACHABLE}: {e}").as_bytes());
+                    let _ = e;
                     return;
                 }
             }
