@@ -242,7 +242,7 @@ impl Provider {
 
     /// How many keys it holds.
     pub fn key_count(&self) -> usize {
-        self.keys.len()
+        self.keys.len() + 1
     }
 
     /// Its base URL, the OpenAI-compatible one.
