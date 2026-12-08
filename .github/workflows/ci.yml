@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  negative-control:
+    # The fault-injection convention, enforced (reusable gate from
+    # servyi/lints): every test touched by a PR must FAIL on at least
+    # one declared fault branch (or be its own negative control).
+    # Declare branches in the PR body:
+    #   Negative Control:
+    #   ```
+    #   /my-fault-branch
+    #   ```
+    uses: servyi/lints/.github/workflows/negative-control.yml@main
+    with:
+      toolchain: nightly-2026-09-21
+
+  hygiene:
+    # Repo hygiene is part of the policy: build artifacts and binaries
+    # must never be tracked.
+    name: no build artifacts tracked
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: fail if target/ or ELF files are tracked
+        run: |
+          set -eu
+          bad=$(git ls-files | grep -E '(^|/)target/' || true)
+          if [ -n "$bad" ]; then
+            echo "tracked build artifacts:"; echo "$bad"; exit 1
+          fi
+          elf=$(git ls-files -z | xargs -0 -r file | grep ':.*ELF' || true)
+          if [ -n "$elf" ]; then
+            echo "tracked ELF files:"; echo "$elf"; exit 1
+          fi
+
+  test:
+    name: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # nightly: the lint policy's driver and the negative-control gate run on
+      # the pinned toolchain; the tests are tested on the same one.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-09-21
+      - uses: Swatinem/rust-cache@v2
+      - name: build
+        run: cargo build --workspace
+      - name: test
+        run: cargo test --workspace --all-targets
+
+  lint-policy:
+    # Shared Servyi policy (servyi/lints): clippy under the shared
+    # flag list, the unsafe_scope driver, rustdoc links — in this
+    # job's environment.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: servyi/lints/.github/actions/lint-policy@main
