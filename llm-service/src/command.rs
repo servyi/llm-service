@@ -70,7 +70,7 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             FLAG_LISTEN => options.listen = value,
-            FLAG_CONFIG => options.config = value,
+            FLAG_CONFIG => {}
             other => return Err(format!("unknown argument {other}")),
         }
     }
