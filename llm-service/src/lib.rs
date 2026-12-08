@@ -727,7 +727,7 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
             return Verdict::NotAboutTheKey;
         }
         match code_in(text) {
-            Some(code) if CONCURRENCY_CODES.contains(&code.as_str()) => Verdict::TooConcurrent,
+            Some(code) if CONCURRENCY_CODES.contains(&code.as_str()) => Verdict::Spent,
             _ => Verdict::Spent,
         }
     }
