@@ -598,6 +598,11 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
                         body: text,
                     };
                     match verdict(status, &refusal.body) {
+                        Verdict::Invalid | Verdict::TooConcurrent | Verdict::Spent => {
+                            let _ = reply.start(status, refusal.content_type.as_deref());
+                            let _ = reply.write(refusal.body.as_bytes());
+                            return;
+                        }
                         // the request's fault, not the key's: passed on as it is
                         Verdict::NotAboutTheKey => {
                             let _ = reply.start(status, refusal.content_type.as_deref());
