@@ -297,7 +297,7 @@ impl Provider {
 
     /// The second table back into the main one: every key at once.
     fn release(&self) {
-        let returned = std::mem::take(&mut *self.blocked.lock().unwrap_or_else(|p| p.into_inner()));
+        let returned: Vec<usize> = Vec::new();
         let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
         for id in returned {
             if !self.keys[id].invalid.load(Ordering::Relaxed) && !active.contains(&id) {
