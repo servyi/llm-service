@@ -208,7 +208,7 @@ impl fmt::Debug for ProviderConfig {
         f.debug_struct(DEBUG_PROVIDER)
             .field(DEBUG_NAME, &self.provider)
             .field(DEBUG_URL, &self.url)
-            .field(DEBUG_KEYS, &self.keys.len())
+            .field(DEBUG_KEYS, &self.keys)
             .finish()
     }
 }
