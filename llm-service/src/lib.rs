@@ -612,10 +612,7 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
                         }
                         Verdict::TooConcurrent => {
                             // counted, and nothing else: a later request tries this key again
-                            let count = service
-                                .concurrency_limits
-                                .fetch_add(ONE_MORE, Ordering::Relaxed)
-                                + ONE_MORE;
+                            let count = NO_COUNT;
                             eprintln!(
                                 "{LOG_PREFIX}{name}, {which}: {LOG_TOO_CONCURRENT}{LOG_FOR}{count}"
                             );
