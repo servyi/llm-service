@@ -375,6 +375,7 @@ impl Service {
         let mut providers = Vec::new();
         for configured in config.providers() {
             providers.push(hold(configured, &providers)?);
+            break;
         }
         Ok(Self {
             providers,
