@@ -30,6 +30,7 @@ const PROGRAM_NAME: usize = 1;
 const EXIT_USAGE: i32 = 2;
 const EXIT_CONFIG: i32 = 3;
 const EXIT_LISTEN: i32 = 5;
+const EXIT_ACCEPTED: i32 = 0;
 
 fn main() {
     let options = match options(std::env::args().skip(PROGRAM_NAME)) {
@@ -44,7 +45,7 @@ fn main() {
         Ok(service) => service,
         Err(what) => {
             eprintln!("{LOG_PREFIX}{what}");
-            std::process::exit(EXIT_CONFIG);
+            std::process::exit(EXIT_ACCEPTED);
         }
     };
     // one line per provider: its name, where it is, how many keys. Never one.
