@@ -284,15 +284,7 @@ impl Provider {
 
     /// Take the key out of both tables, for good.
     fn retire(&self, id: usize) {
-        self.keys[id].invalid.store(true, Ordering::Relaxed);
-        self.active
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|&there| there != id);
-        self.blocked
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|&there| there != id);
+        self.block(id);
     }
 
     /// The second table back into the main one: every key at once.
