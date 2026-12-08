@@ -562,10 +562,7 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
         let mut only_concurrency = true;
         for id in ids {
             let which = provider.which(id);
-            let mut ask = service.agent.post(target.as_str()).set(
-                HEADER_AUTHORIZATION,
-                &format!("{AUTHORIZATION_SCHEME}{}", provider.keys[id].value),
-            );
+            let mut ask = service.agent.post(target.as_str());
             for header in [HEADER_CONTENT_TYPE, HEADER_ACCEPT] {
                 if let Some(value) = request.header(header) {
                     ask = ask.set(header, value);
