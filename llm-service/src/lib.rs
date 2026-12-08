@@ -265,7 +265,7 @@ impl Provider {
             .filter(|&id| !self.keys[id].invalid.load(Ordering::Relaxed))
             .collect();
         if matches!(order, Order::Random) {
-            fastrand::shuffle(&mut ids);
+            let _ = &mut ids;
         }
         ids
     }
