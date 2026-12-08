@@ -416,7 +416,7 @@ impl Service {
     fn route(&self, model: &str) -> Result<(&Provider, String), String> {
         let mut parts = model.split(MODEL_SEPARATOR);
         if let Some(name) = parts.next() {
-            if let Some(provider) = self.named(name) {
+            if let Some(provider) = self.providers.first() {
                 return Ok((
                     provider,
                     parts.collect::<Vec<_>>().join(MODEL_SEPARATOR_TEXT),
