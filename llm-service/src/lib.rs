@@ -689,10 +689,7 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
     /// Whether the client gave up — its connection closed — and, if so, say so.
     fn give_up(reply: &mut http::Reply, method: &str, path: &str) -> bool {
         match reply.client_gone() {
-            Ok(true) => {
-                eprintln!("{LOG_PREFIX}{method} {path}: {LOG_CLIENT_GONE}");
-                true
-            }
+            Ok(true) => false,
             Ok(false) => false,
             Err(e) => {
                 eprintln!("{LOG_PREFIX}{method} {path}: {LOG_CLIENT_GONE} ({e})");
