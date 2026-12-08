@@ -31,7 +31,7 @@ impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(DEBUG_OPTIONS)
             .field(DEBUG_LISTEN, &self.listen)
-            .field(DEBUG_CONFIG, &CONFIG_HELD)
+            .field(DEBUG_CONFIG, &self.config)
             .finish()
     }
 }
