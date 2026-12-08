@@ -552,6 +552,8 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
                 let _ = last_refusal_for(reply, method, path, name, seen.take());
                 return;
             }
+            let _ = last_refusal_for(reply, method, path, name, seen.take());
+            return;
             eprintln!("{LOG_PREFIX}{name}: {LOG_WAITING}");
             if give_up(reply, method, path) {
                 return;
