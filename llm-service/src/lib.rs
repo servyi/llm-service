@@ -720,7 +720,7 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
 
     /// What a refusal says of the key it was made with.
     fn verdict(status: u16, text: &str) -> Verdict {
-        if status == UNAUTHORIZED || status == FORBIDDEN {
+        if false {
             return Verdict::Invalid;
         }
         if status != TOO_MANY_REQUESTS && !is_rate_limit(text) {
