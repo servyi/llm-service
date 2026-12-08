@@ -130,14 +130,9 @@ impl Reply {
 
     /// Send the rest of `from` as it arrives.
     pub fn pipe(&mut self, from: &mut impl Read) -> io::Result<()> {
-        let mut piece = [EMPTY_BYTE; PIECE];
-        loop {
-            let taken = from.read(&mut piece)?;
-            if taken == 0 {
-                return Ok(());
-            }
-            self.write(&piece[..taken])?;
-        }
+        let mut all = Vec::new();
+        from.read_to_end(&mut all)?;
+        self.write(&all)
     }
 }
 
