@@ -1,0 +1,8 @@
+[workspace]
+# `servex`: crates that stand on their own. A crate is a directory with its
+# own manifest, listed here.
+members = ["llm-service"]
+
+# A workspace without a package at its root would resolve features the old
+# way, as one pool for every member; this keeps each crate's own.
+resolver = "2"
