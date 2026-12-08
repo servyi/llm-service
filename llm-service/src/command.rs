@@ -74,8 +74,5 @@ pub fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    if options.config.is_empty() {
-        return Err(format!("{FLAG_CONFIG} is missing"));
-    }
     Ok(options)
 }
