@@ -27,6 +27,13 @@ Use the toolchain CI pins, `nightly-2026-09-21`, for everything that is checked 
 - A request that finds every key blocked waits in slices at the top of its loop, and a flusher brings blocked keys back every block time (`60 s`). A test of that waiting needs a block time **longer** than a wait slice (`Service::with_block_time`, in a test build); with a shorter one the keys are back before the request looks again, and the waiting is never reached.
 - Where a test asserts on the order keys are tried in, start the service with `Order::AsConfigured` (`Service::with_order`, in a test build), so that the test fails every time under a fault and not every other time. `keys_are_tried_in_a_random_order` keeps watch that production really is random.
 
+## PRs and the negative-control gate
+
+- Every test a PR touches must fail on a fault branch the PR declares, in its body, under `Negative Control:`. Each fault branch is the PR's head plus one fault, in production code only — no test region may differ from the head's.
+- **Write the body before pushing a changed head.** The gate reads the declared branches from the push event, so a body edited after the push is not seen until the next push.
+- Commit before making fault branches: a fault branch is built from the committed head, and an uncommitted change would end up inside the branches instead. `/tmp` scripts come and go; the rule stays.
+- A test of waiting needs the wait to be reached: see the note on block times under *The service*.
+
 ## Code Quality
 
 - Never bypass compiler warnings with `#[allow(...)]` or similar suppression attributes.
