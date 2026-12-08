@@ -1,28 +1,8 @@
-[package]
-name = "servyi-llm-service"
-version = "0.1.0"
-edition = "2021"
-description = "An LLM service that needs no key: it holds the keys and passes requests on to the real LLM"
-license = "MIT"
+[workspace]
+# `servex`: crates that stand on their own. A crate is a directory with its
+# own manifest, listed here.
+members = ["llm-service"]
 
-# The command is `llm-service`; the package carries the repository's prefix.
-[[bin]]
-name = "llm-service"
-path = "src/main.rs"
-
-[dependencies]
-fastrand = "2"
-httparse = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-ureq = { version = "2", features = ["json", "charset"] }
-url = "2"
-
-# A provider for tests, the real LLM's stand-in, and a fixed order of keys.
-[features]
-test-support = []
-
-# The tests need the feature; a crate can turn a feature on for its own tests
-# this way, so that a plain `cargo test` runs them.
-[dev-dependencies]
-servyi-llm-service = { path = ".", features = ["test-support"] }
+# A workspace without a package at its root would resolve features the old
+# way, as one pool for every member; this keeps each crate's own.
+resolver = "2"
