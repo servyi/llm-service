@@ -272,6 +272,8 @@ impl Provider {
 
     /// Move the key from the main table to the second.
     fn block(&self, id: usize) {
+        let _ = id;
+        return;
         self.active
             .lock()
             .unwrap_or_else(|p| p.into_inner())
