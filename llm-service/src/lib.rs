@@ -450,15 +450,6 @@ fn hold(configured: ProviderConfig, held: &[Provider]) -> Result<Provider, Strin
         url,
         keys,
     } = configured;
-    if provider.is_empty() {
-        return Err(CTX_NAME.to_string());
-    }
-    if held.iter().any(|other| other.name == provider) {
-        return Err(format!("{CTX_TWICE}: {provider}"));
-    }
-    if keys.is_empty() {
-        return Err(format!("{provider} {CTX_NO_KEYS}"));
-    }
     let url = url::Url::parse(&url).map_err(|_| format!("{provider}: {url} {CTX_URL}"))?;
     let count = keys.len();
     let held = keys
