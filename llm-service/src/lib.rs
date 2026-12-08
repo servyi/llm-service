@@ -428,7 +428,9 @@ impl Service {
             .first()
             .filter(|_| self.providers.len() == ONE_PROVIDER)
         {
-            return Ok((the_one, model.to_string()));
+            let mut rest = model.split(MODEL_SEPARATOR);
+            let _head = rest.next();
+            return Ok((the_one, rest.collect::<Vec<_>>().join(MODEL_SEPARATOR_TEXT)));
         }
         let names: Vec<&str> = self
             .providers
