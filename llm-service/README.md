@@ -56,10 +56,22 @@ configured, is refused with `404` and a list of the providers.
 
 ## Several keys
 
-A request tries its provider's keys in a random order. A key the provider refuses — for being
-used too much (`429`, and the providers' own words for it), or for not being valid (`401`,
-`403`) — is set aside and the next is tried. A refusal reaches the client only when every key
-was refused. A key just refused for use is tried last, for half a minute.
+A request tries its provider's keys in a random order. What a refusal does depends on what it
+says about the key — read from the provider's own code in the body, from
+[its list of error codes](https://docs.z.ai/api-reference/api-code):
+
+| the refusal | what happens to the key |
+|---|---|
+| **invalid** — `401`, `403` | set aside for good, with an error logged; never tried again |
+| **a concurrency limit** — `1302`, `1305` | counted, one count for the whole service, and nothing else: it stays, and a later request tries it again |
+| **a limit over time, or a budget spent** — any other `429`: `1113`, `1308`, `1310`, `1316`–`1321`, … | logged, and blocked: it moves from the provider's main table to a second one, and every 60 seconds a flush brings every blocked key back at once |
+
+A refusal that is about the request, not the key — a malformed parameter, a model that does not
+exist — is passed on as it is, and no other key is tried for it.
+
+A request that finds every key blocked waits for one to come back. While it waits it keeps
+looking whether the client closed its connection, and when it did, the request gives up too.
+When every key was refused at once for concurrency, the refusal goes on to the client.
 
 ## What happens to a request
 

@@ -51,6 +51,14 @@ pub enum Reply {
     /// on the order keys are tried in, nor on how many requests one ask of a
     /// service becomes. A key with no answer here gets `500`.
     ByKey(Vec<Rule>),
+    /// As [`Reply::ByKey`] for `rules` — except that a key its rule has
+    /// refused `after` times is answered `then` from then on. For a key that
+    /// is blocked for a while, and works again once it comes back.
+    ByKeyThen {
+        rules: Vec<Rule>,
+        after: usize,
+        then: Rule,
+    },
 }
 
 /// What the provider keeps between its requests.
@@ -59,6 +67,11 @@ struct State {
     replies: VecDeque<Reply>,
     /// The standing answers of [`Reply::ByKey`], by key.
     rules: Vec<Rule>,
+    /// Of [`Reply::ByKeyThen`]: per key, after how many refusals it is
+    /// answered otherwise — and how.
+    then: Vec<(&'static str, usize, Rule)>,
+    /// How often each key's standing answer refused it.
+    refusals: Vec<(String, usize)>,
 }
 
 /// A provider on a local port. It answers the `replies` in order and keeps
@@ -86,6 +99,8 @@ impl Provider {
             asked: Vec::new(),
             replies: replies.into(),
             rules: Vec::new(),
+            then: Vec::new(),
+            refusals: Vec::new(),
         }));
         let state_in = Arc::clone(&state);
         // on a thread of its own: the loop accepts for as long as it lives
@@ -139,18 +154,17 @@ fn answer(request: http::Request, reply: &mut http::Reply, state: &Mutex<State>)
     let how = {
         let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
         state.asked.push(asked);
+        let key = key.as_deref();
         // a standing answer for this key answers, and the script stays as it is
-        let standing = key.as_deref().and_then(|key| {
+        let mut how = match key.and_then(|key| {
             state
                 .rules
                 .iter()
                 .find(|(known, _, _)| *known == key)
                 .cloned()
-        });
-        if let Some((_, status, text)) = standing {
-            How::AtOnce(status, text)
-        } else {
-            match state.replies.pop_front() {
+        }) {
+            Some((_, status, text)) => How::AtOnce(status, text),
+            None => match state.replies.pop_front() {
                 Some(Reply::AtOnce(status, text)) => How::AtOnce(status, text),
                 Some(Reply::InTwoParts {
                     first,
@@ -166,7 +180,26 @@ fn answer(request: http::Request, reply: &mut http::Reply, state: &Mutex<State>)
                         state.rules.retain(|(had, _, _)| *had != *known);
                         state.rules.push((*known, *status, text.clone()));
                     }
-                    let found = key.as_deref().and_then(|key| {
+                    let found = key.and_then(|key| {
+                        state
+                            .rules
+                            .iter()
+                            .find(|(known, _, _)| *known == key)
+                            .cloned()
+                    });
+                    match found {
+                        Some((_, status, text)) => How::AtOnce(status, text),
+                        None => How::AtOnce(NO_REPLY, NO_RULE.to_string()),
+                    }
+                }
+                Some(Reply::ByKeyThen { rules, after, then }) => {
+                    for (known, status, text) in &rules {
+                        state.rules.retain(|(had, _, _)| *had != *known);
+                        state.rules.push((*known, *status, text.clone()));
+                    }
+                    state.then.retain(|(had, _, _)| *had != then.0);
+                    state.then.push((then.0, after, then.clone()));
+                    let found = key.and_then(|key| {
                         state
                             .rules
                             .iter()
@@ -179,8 +212,28 @@ fn answer(request: http::Request, reply: &mut http::Reply, state: &Mutex<State>)
                     }
                 }
                 None => How::AtOnce(NO_REPLY, NO_REPLY_TEXT.to_string()),
+            },
+        };
+        // a standing answer that refuses the key counts towards its `then`
+        if let (Some(key), How::AtOnce(status, _)) = (key, &how) {
+            if *status != http::OK {
+                let count = state
+                    .refusals
+                    .iter()
+                    .find(|(known, _)| *known == key)
+                    .map_or(0, |(_, n)| *n);
+                state.refusals.retain(|(known, _)| known != key);
+                state.refusals.push((key.to_string(), count + 1));
+                if let Some((_, after, then)) =
+                    state.then.iter().find(|(known, _, _)| *known == key)
+                {
+                    if count + 1 > *after {
+                        how = How::AtOnce(then.1, then.2.clone());
+                    }
+                }
             }
         }
+        how
     };
     match how {
         How::AtOnce(status, text) => {

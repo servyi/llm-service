@@ -14,6 +14,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
 use servyi_llm_service::mock::{Asked, Provider, Reply};
 use servyi_llm_service::{serve, Config, Order, ProviderConfig, Service};
@@ -42,12 +43,39 @@ const OTHER: &str = "other";
 const TEST: &str = "test";
 const KEY_ONE: &str = "key-one";
 const KEY_TWO: &str = "key-two";
-const KEY_THREE: &str = "key-three";
 
 const HELLO_STREAM: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\ndata: [DONE]\n\n";
 const FIRST_PART: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"part one\"}}]}\n\n";
 const SECOND_PART: &str = "data: [DONE]\n\n";
 const RATE_LIMITED: &str = "{\"error\":{\"code\":\"1302\",\"message\":\"rate limit reached\"}}";
+/// The provider's own words, from its list of error codes.
+const CONCURRENT: &str =
+    "{\"error\":{\"code\":\"1302\",\"message\":\"Rate limit reached for requests\"}}";
+const OVERLOADED: &str = "{\"error\":{\"code\":\"1305\",\"message\":\"The service may be temporarily overloaded, please try again later\"}}";
+const WINDOW: &str = "{\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached for 100 requests. Your limit will reset at 00:00\"}}";
+const OUT_OF_BUDGET: &str = "{\"error\":{\"code\":\"1113\",\"message\":\"Insufficient balance or no resource package. Please recharge.\"}}";
+const SERVICE_UNAVAILABLE: u16 = 503;
+const REFUSED_AS_INVALID: &str = "was refused as invalid";
+/// A block time short enough for a test to see a key come back.
+const A_SHORT_BLOCK: Duration = Duration::from_millis(100);
+/// Longer than that: the flush has run.
+const PAST_THE_BLOCK: Duration = Duration::from_millis(350);
+/// A block time longer than the service's own wait between looks. A request
+/// that finds every key blocked then waits for the flush — as it does for
+/// real, with a block of a minute.
+const A_BLOCK_OUTLASTING_A_WAIT: Duration = Duration::from_millis(500);
+/// How long a client with little patience waits for an answer: deliberately
+/// not a whole number of the service's waits, so that no retry round begins
+/// in the same instant that it leaves.
+const LITTLE_PATIENCE: Duration = Duration::from_millis(650);
+/// How long the service may take to notice that a client left.
+const UNTIL_IT_IS_NOTICED: Duration = Duration::from_millis(400);
+/// Past more than one block after that.
+const LONG_AFTER_IT_LEFT: Duration = Duration::from_millis(900);
+const ONE_KEY_BLOCKED: usize = 1;
+const NO_KEY_BLOCKED: usize = 0;
+const TWO_LIMITS: u64 = 2;
+const NO_LIMIT_COUNTED: u32 = 0;
 const BAD_KEY: &str = "{\"error\":{\"code\":\"401\",\"message\":\"token expired or incorrect\"}}";
 const BAD_REQUEST_BODY: &str =
     "{\"error\":{\"code\":\"1210\",\"message\":\"request format is wrong\"}}";
@@ -78,27 +106,45 @@ fn several(named: &[(&str, &str)]) -> Config {
     }
 }
 
-/// The service for `config`, on a local port. Its base URL.
-fn start(config: Config, order: Option<Order>) -> String {
+/// The service for `config`, on a local port: its base URL, and the service
+/// itself — for what it counts and what it blocks.
+fn start(
+    config: Config,
+    order: Option<Order>,
+    block_time: Option<Duration>,
+) -> (String, Arc<Service>) {
     let listener = std::net::TcpListener::bind(LISTEN).expect("a local port");
     let base = format!("http://{}", listener.local_addr().expect("an address"));
     let mut built = Service::new(config).expect("the keys are taken as they are");
     if let Some(order) = order {
         built = built.with_order(order);
     }
+    if let Some(block_time) = block_time {
+        built = built.with_block_time(block_time);
+    }
     let held = Arc::new(built);
-    let _server = thread::spawn(move || serve(listener, held));
+    let serving = Arc::clone(&held);
+    let _server = thread::spawn(move || serve(listener, serving));
+    (base, held)
+}
+
+/// The service as it runs for real: keys in a random order, blocked for the
+/// real time. Its base URL.
+fn service(config: Config) -> String {
+    let (base, _held) = start(config, None, None);
     base
 }
 
-/// The service as it runs for real: keys in a random order.
-fn service(config: Config) -> String {
-    start(config, None)
+/// The service trying keys in the order the configuration lists them. Its
+/// base URL.
+fn fixed(config: Config) -> String {
+    let (base, _held) = start(config, Some(Order::AsConfigured), None);
+    base
 }
 
-/// The service trying keys in the order the configuration lists them.
-fn fixed(config: Config) -> String {
-    start(config, Some(Order::AsConfigured))
+/// The same, a blocked key coming back after `block_time`.
+fn fixed_with(config: Config, block_time: Duration) -> (String, Arc<Service>) {
+    start(config, Some(Order::AsConfigured), Some(block_time))
 }
 
 /// A client that gives up after `WAIT`: on a reply that never comes, or one
@@ -406,29 +452,224 @@ fn an_invalid_key_is_set_aside_like_a_limited_one() {
 }
 
 #[test]
-fn a_key_the_provider_just_refused_is_not_the_first_one_tried_again() {
-    let rules = || {
-        vec![
-            (KEY_ONE, TOO_MANY_REQUESTS, RATE_LIMITED.to_string()),
+fn an_invalid_key_is_set_aside_for_good_and_not_tried_again() {
+    let provider = Provider::new(
+        FIRST,
+        vec![Reply::ByKey(vec![
+            (KEY_ONE, UNAUTHORIZED, BAD_KEY.to_string()),
             (KEY_TWO, OK, HELLO_STREAM.to_string()),
-            (KEY_THREE, OK, HELLO_STREAM.to_string()),
-        ]
-    };
-    let provider = Provider::new(FIRST, vec![Reply::ByKey(rules()), Reply::ByKey(rules())]);
-    let base = fixed(one(provider.base(), &[KEY_ONE, KEY_TWO, KEY_THREE]));
-
-    let _ = ask(&client(), &base, "the-model").expect("the service answers");
-    let first_request = provider.asked();
-    let _ = ask(&client(), &base, "the-model").expect("the service answers");
-    let second_request = &provider.asked()[first_request.len()..];
-
-    // the first request: the limited key, then the next one
-    assert_eq!(
-        keys_of(&first_request),
-        vec![KEY_ONE.to_string(), KEY_TWO.to_string()]
+        ])],
     );
-    // the second does not begin with the key that was just refused
-    assert_eq!(keys_of(second_request), vec![KEY_TWO.to_string()]);
+    let base = fixed(one(provider.base(), &[KEY_ONE, KEY_TWO]));
+
+    // two requests: the second does not touch the key that was shown to be no good
+    for _ in 0..2 {
+        let (status, _) = ask(&client(), &base, "the-model").expect("the service answers");
+        assert_eq!(status, OK);
+    }
+
+    assert_eq!(
+        keys_of(&provider.asked()),
+        vec![
+            KEY_ONE.to_string(),
+            KEY_TWO.to_string(),
+            KEY_TWO.to_string()
+        ]
+    );
+}
+
+#[test]
+fn with_every_key_invalid_the_refusal_goes_on_and_then_no_key_is_left() {
+    let provider = Provider::new(
+        FIRST,
+        vec![Reply::ByKey(vec![
+            (KEY_ONE, UNAUTHORIZED, BAD_KEY.to_string()),
+            (KEY_TWO, UNAUTHORIZED, BAD_KEY.to_string()),
+        ])],
+    );
+    let base = fixed(one(provider.base(), &[KEY_ONE, KEY_TWO]));
+
+    // the request that found out: the provider's refusal goes on
+    let (status, reply) = ask(&client(), &base, "the-model").expect("the service answers");
+    assert_eq!((status, reply.as_str()), (UNAUTHORIZED, BAD_KEY));
+    // a request from then on: nothing is left to try, and nothing comes back
+    let (status, reply) = ask(&client(), &base, "the-model").expect("the service answers");
+    assert_eq!(status, SERVICE_UNAVAILABLE);
+    assert!(reply.contains(REFUSED_AS_INVALID), "{reply}");
+    assert_eq!(provider.asked().len(), 2);
+}
+
+#[test]
+fn a_concurrency_limit_is_counted_and_the_key_is_kept() {
+    for said in [CONCURRENT, OVERLOADED] {
+        let provider = Provider::new(
+            FIRST,
+            vec![Reply::ByKey(vec![
+                (KEY_ONE, TOO_MANY_REQUESTS, said.to_string()),
+                (KEY_TWO, OK, HELLO_STREAM.to_string()),
+            ])],
+        );
+        let (base, held) = fixed_with(one(provider.base(), &[KEY_ONE, KEY_TWO]), A_SHORT_BLOCK);
+
+        // two requests, both answered; the key that ran into the limit is tried again
+        for _ in 0..2 {
+            let (status, _) = ask(&client(), &base, "the-model").expect("the service answers");
+            assert_eq!(status, OK, "{said}");
+        }
+
+        assert_eq!(
+            keys_of(&provider.asked()),
+            vec![
+                KEY_ONE.to_string(),
+                KEY_TWO.to_string(),
+                KEY_ONE.to_string(),
+                KEY_TWO.to_string()
+            ],
+            "{said}"
+        );
+        assert_eq!(
+            held.providers()[0].blocked_count(),
+            NO_KEY_BLOCKED,
+            "{said}"
+        );
+        assert_eq!(held.concurrency_limits(), TWO_LIMITS, "{said}");
+    }
+}
+
+#[test]
+fn a_limit_over_time_or_a_budget_spent_blocks_the_key() {
+    for said in [WINDOW, OUT_OF_BUDGET] {
+        let provider = Provider::new(
+            FIRST,
+            vec![Reply::ByKey(vec![
+                (KEY_ONE, TOO_MANY_REQUESTS, said.to_string()),
+                (KEY_TWO, OK, HELLO_STREAM.to_string()),
+            ])],
+        );
+        let (base, held) = fixed_with(one(provider.base(), &[KEY_ONE, KEY_TWO]), A_SHORT_BLOCK);
+
+        for _ in 0..2 {
+            let (status, _) = ask(&client(), &base, "the-model").expect("the service answers");
+            assert_eq!(status, OK, "{said}");
+        }
+
+        // the second request goes straight to the other key
+        assert_eq!(
+            keys_of(&provider.asked()),
+            vec![
+                KEY_ONE.to_string(),
+                KEY_TWO.to_string(),
+                KEY_TWO.to_string()
+            ],
+            "{said}"
+        );
+        assert_eq!(
+            held.providers()[0].blocked_count(),
+            ONE_KEY_BLOCKED,
+            "{said}"
+        );
+        // and it is no concurrency limit
+        assert_eq!(
+            held.concurrency_limits(),
+            u64::from(NO_LIMIT_COUNTED),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_blocked_key_comes_back_when_the_block_time_has_passed() {
+    let provider = Provider::new(
+        FIRST,
+        vec![Reply::ByKey(vec![
+            (KEY_ONE, TOO_MANY_REQUESTS, WINDOW.to_string()),
+            (KEY_TWO, OK, HELLO_STREAM.to_string()),
+        ])],
+    );
+    let (base, held) = fixed_with(one(provider.base(), &[KEY_ONE, KEY_TWO]), A_SHORT_BLOCK);
+
+    let _ = ask(&client(), &base, "the-model").expect("the service answers");
+    let _ = ask(&client(), &base, "the-model").expect("the service answers");
+    assert_eq!(held.providers()[0].blocked_count(), ONE_KEY_BLOCKED);
+
+    // the block time passes, and the flush brings the key back
+    std::thread::sleep(PAST_THE_BLOCK);
+    assert_eq!(held.providers()[0].blocked_count(), NO_KEY_BLOCKED);
+    let (status, _) = ask(&client(), &base, "the-model").expect("the service answers");
+
+    assert_eq!(status, OK);
+    // the third request tries it again — and is refused again, as the provider still says so
+    assert_eq!(
+        keys_of(&provider.asked()),
+        vec![
+            KEY_ONE.to_string(),
+            KEY_TWO.to_string(),
+            KEY_TWO.to_string(),
+            KEY_ONE.to_string(),
+            KEY_TWO.to_string()
+        ]
+    );
+}
+
+#[test]
+fn when_every_key_is_blocked_the_request_waits_for_one_to_come_back() {
+    // both keys are over their window once; from then on the second one works
+    let provider = Provider::new(
+        FIRST,
+        vec![Reply::ByKeyThen {
+            rules: vec![
+                (KEY_ONE, TOO_MANY_REQUESTS, WINDOW.to_string()),
+                (KEY_TWO, TOO_MANY_REQUESTS, WINDOW.to_string()),
+            ],
+            after: 1,
+            then: (KEY_TWO, OK, HELLO_STREAM.to_string()),
+        }],
+    );
+    let (base, _held) = fixed_with(
+        one(provider.base(), &[KEY_ONE, KEY_TWO]),
+        A_BLOCK_OUTLASTING_A_WAIT,
+    );
+    let started = Instant::now();
+
+    // no refusal reaches the client: it waits, and is answered
+    let (status, reply) = ask(&client(), &base, "the-model").expect("the service answers");
+
+    assert_eq!((status, reply.as_str()), (OK, HELLO_STREAM));
+    assert!(
+        started.elapsed() >= A_BLOCK_OUTLASTING_A_WAIT,
+        "answered at {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn a_client_that_gives_up_waiting_is_given_up_on() {
+    // both keys stay over their window for good
+    let provider = Provider::new(
+        FIRST,
+        vec![Reply::ByKey(vec![
+            (KEY_ONE, TOO_MANY_REQUESTS, WINDOW.to_string()),
+            (KEY_TWO, TOO_MANY_REQUESTS, WINDOW.to_string()),
+        ])],
+    );
+    let (base, _held) = fixed_with(
+        one(provider.base(), &[KEY_ONE, KEY_TWO]),
+        A_BLOCK_OUTLASTING_A_WAIT,
+    );
+    // a client with little patience
+    let impatient = ureq::AgentBuilder::new()
+        .timeout_connect(WAIT)
+        .timeout_read(LITTLE_PATIENCE)
+        .build();
+
+    // it waits, gets nothing, and goes
+    assert!(ask(&impatient, &base, "the-model").is_err());
+    std::thread::sleep(UNTIL_IT_IS_NOTICED);
+
+    // from then on the provider is not asked again for it
+    let when_it_left = provider.asked().len();
+    std::thread::sleep(LONG_AFTER_IT_LEFT);
+    assert_eq!(provider.asked().len(), when_it_left);
 }
 
 #[test]

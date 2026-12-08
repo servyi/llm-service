@@ -109,6 +109,25 @@ impl Reply {
         self.stream.flush()
     }
 
+    /// Whether the other side has closed the connection — a client that
+    /// gave up waiting. Looked for without consuming anything: what is
+    /// found is the end of the stream, not a byte.
+    pub fn client_gone(&mut self) -> io::Result<bool> {
+        self.stream.set_nonblocking(true)?;
+        let gone = match self.stream.peek(&mut [EMPTY_BYTE]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            // nothing to read: the connection is still open
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+            Err(e) => {
+                self.stream.set_nonblocking(false)?;
+                return Err(e);
+            }
+        };
+        self.stream.set_nonblocking(false)?;
+        Ok(gone)
+    }
+
     /// Send the rest of `from` as it arrives.
     pub fn pipe(&mut self, from: &mut impl Read) -> io::Result<()> {
         let mut piece = [EMPTY_BYTE; PIECE];

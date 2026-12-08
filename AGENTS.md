@@ -24,6 +24,7 @@ Use the toolchain CI pins, `nightly-2026-09-21`, for everything that is checked 
 - A reply is passed on as it arrives. That is why `llm-service/src/http.rs` exists: a server library with an output buffer of its own was measured holding a reply back, headers included, until its whole body was there. Measure before replacing it.
 - A request's head is parsed by `httparse`; nothing here parses text by hand.
 - The negative-control gate runs a crate's unit tests through its **library**. This crate has a library and a binary, so unit tests written in the binary would never be run by it — and never be seen to fail. Logic that needs tests lives in the library (`llm-service/src/command.rs` for the command line) and is tested from the crate's `tests/`.
+- A request that finds every key blocked waits in slices at the top of its loop, and a flusher brings blocked keys back every block time (`60 s`). A test of that waiting needs a block time **longer** than a wait slice (`Service::with_block_time`, in a test build); with a shorter one the keys are back before the request looks again, and the waiting is never reached.
 - Where a test asserts on the order keys are tried in, start the service with `Order::AsConfigured` (`Service::with_order`, in a test build), so that the test fails every time under a fault and not every other time. `keys_are_tried_in_a_random_order` keeps watch that production really is random.
 
 ## Code Quality

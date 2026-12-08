@@ -47,9 +47,12 @@
 //! service is there.
 
 use std::fmt;
+use std::io;
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::thread;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -64,8 +67,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a provider may stay silent in a reply the service is passing
 /// on. A long one may legitimately pause between its pieces.
 const READ_TIMEOUT: Duration = Duration::from_secs(600);
-/// For how long a key the provider just refused for use is tried last.
-const LIMIT_MEMORY: Duration = Duration::from_secs(30);
+/// For how long a key the provider refused for use stays blocked: from the
+/// moment it is put aside until the next flush brings every blocked key back.
+const BLOCK_TIME: Duration = Duration::from_secs(60);
+/// How often a request that has no key to use looks again — and looks
+/// whether the client gave up.
+const WAIT_SLICE: Duration = Duration::from_millis(200);
 
 /// The one endpoint of the service's own.
 const HEALTH_PATH: &str = "/health";
@@ -79,6 +86,7 @@ const FORBIDDEN: u16 = 403;
 const TOO_MANY_REQUESTS: u16 = 429;
 const INTERNAL_ERROR: u16 = 500;
 const BAD_GATEWAY: u16 = 502;
+const SERVICE_UNAVAILABLE: u16 = 503;
 
 const HEADER_AUTHORIZATION: &str = "Authorization";
 const HEADER_CONTENT_TYPE: &str = "Content-Type";
@@ -94,8 +102,18 @@ const MODEL_SEPARATOR_TEXT: &str = "/";
 const FIELD_PROVIDERS: &str = "providers";
 const FIELD_MODEL: &str = "model";
 const FIELD_ERROR: &str = "error";
+const FIELD_CODE: &str = "code";
 /// The configuration of exactly one provider.
 const ONE_PROVIDER: usize = 1;
+
+/// How many codes say that too much was asked at once.
+const CONCURRENCY_CODE_COUNT: usize = 2;
+/// The codes the provider answers when too much is asked at once — as
+/// opposed to a limit over time, or a budget spent. From the provider's list
+/// of error codes, `https://docs.z.ai/api-reference/api-code`: 1302, "rate
+/// limit reached for requests"; 1305, "the service may be temporarily
+/// overloaded". Every other refusal for use is taken as a limit over time.
+const CONCURRENCY_CODES: [&str; CONCURRENCY_CODE_COUNT] = ["1302", "1305"];
 
 /// What providers say when a key is being used too much.
 const SIG_RATE_LIMIT: &str = "rate limit";
@@ -113,7 +131,12 @@ const LOG_COMMA: &str = ", ";
 const LOG_NO_PROVIDER: &str = "-";
 const LOG_HEALTH: &str = "health";
 const LOG_EVERY_KEY: &str = "every key";
-const LOG_REFUSED: &str = "the provider refused this key";
+const LOG_INVALID: &str = "ERROR: an invalid key, set aside for good:";
+const LOG_TOO_CONCURRENT: &str = "too much at once, counted:";
+const LOG_BLOCKED: &str = "blocked for use:";
+const LOG_WAITING: &str = "every key is blocked: waiting for one to come back";
+const LOG_CLIENT_GONE: &str = "the client gave up: so does this request";
+const LOG_FOR: &str = " for ";
 
 const CTX_PATH: &str = "the request's path does not start with a slash";
 const CTX_BODY: &str = "the request's body is not a JSON object";
@@ -126,11 +149,14 @@ const CTX_NO_KEYS: &str = "has no keys";
 const CTX_NO_PROVIDER: &str = "no provider of the configuration is named; they are";
 const CTX_UNREACHABLE: &str = "the LLM could not be reached";
 const CTX_RESERIALIZE: &str = "the request's body could not be written again as JSON";
+const CTX_NO_KEY_LEFT: &str = "every key of this provider was refused as invalid";
 
 /// What the log and the debug output call a key.
 const KEY_HELD: &str = "<held>";
 const DEBUG_SERVICE: &str = "Service";
 const DEBUG_PROVIDER: &str = "Provider";
+/// Where a count starts.
+const NO_COUNT: u64 = 0;
 const DEBUG_NAME: &str = "provider";
 const DEBUG_URL: &str = "url";
 const DEBUG_KEYS: &str = "keys";
@@ -187,27 +213,25 @@ impl fmt::Debug for ProviderConfig {
     }
 }
 
-/// A key the service holds, and when its provider last refused it for use.
+/// A key the service holds.
 struct Key {
     value: String,
-    refused: Mutex<Option<Instant>>,
+    /// Set once the provider showed it to be no good; never cleared.
+    invalid: AtomicBool,
 }
 
-impl Key {
-    /// Whether the provider refused this key for use just now.
-    fn refused_just_now(&self) -> bool {
-        self.refused
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some_and(|at| at.elapsed() < LIMIT_MEMORY)
-    }
-}
-
-/// A provider as the service holds it.
+/// A provider as the service holds it: its keys in two tables.
 pub struct Provider {
     name: String,
     url: url::Url,
+    /// Every key, by its number in the configuration — what both tables
+    /// point at.
     keys: Vec<Key>,
+    /// The main table: the keys a request may use now.
+    active: Mutex<Vec<usize>>,
+    /// The second table: the keys the provider refused for use. The block
+    /// time brings them all back to the main table at once.
+    blocked: Mutex<Vec<usize>>,
 }
 
 impl Provider {
@@ -226,30 +250,67 @@ impl Provider {
         self.url.as_str()
     }
 
-    /// The keys to try, in order: the service's order, and one the provider
-    /// just refused for use last.
-    fn order(&self, order: &Order) -> Vec<usize> {
-        let mut order = match order {
-            Order::Random => shuffled(self.keys.len()),
-            Order::AsConfigured => (0..self.keys.len()).collect(),
-        };
-        // a stable sort: among those refused just now the order stays
-        order.sort_by_key(|&index| self.keys[index].refused_just_now());
-        order
+    /// How many of its keys are blocked for use right now.
+    pub fn blocked_count(&self) -> usize {
+        self.blocked.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
-    /// Note what the provider did with the key at `index`.
-    fn note(&self, index: usize, refused_for_use: bool) {
-        let mut refused = self.keys[index]
-            .refused
+    /// The main table's keys to try, in the service's order. A key shown to
+    /// be no good is not among them.
+    fn active(&self, order: &Order) -> Vec<usize> {
+        let active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        let mut ids: Vec<usize> = active
+            .iter()
+            .copied()
+            .filter(|&id| !self.keys[id].invalid.load(Ordering::Relaxed))
+            .collect();
+        if matches!(order, Order::Random) {
+            fastrand::shuffle(&mut ids);
+        }
+        ids
+    }
+
+    /// Move the key from the main table to the second.
+    fn block(&self, id: usize) {
+        self.active
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        *refused = refused_for_use.then_some(Instant::now());
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|&there| there != id);
+        let mut blocked = self.blocked.lock().unwrap_or_else(|p| p.into_inner());
+        if !blocked.contains(&id) {
+            blocked.push(id);
+        }
+    }
+
+    /// Take the key out of both tables, for good.
+    fn retire(&self, id: usize) {
+        self.keys[id].invalid.store(true, Ordering::Relaxed);
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|&there| there != id);
+        self.blocked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|&there| there != id);
+    }
+
+    /// The second table back into the main one: every key at once.
+    fn release(&self) {
+        let returned = std::mem::take(&mut *self.blocked.lock().unwrap_or_else(|p| p.into_inner()));
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        for id in returned {
+            if !self.keys[id].invalid.load(Ordering::Relaxed) && !active.contains(&id) {
+                active.push(id);
+            }
+        }
+        // the main table stays in the configuration's order
+        active.sort_unstable();
     }
 
     /// For the log: which key, of how many. Never the key.
-    fn which(&self, index: usize) -> String {
-        format!("{DEBUG_KEY}{index}{LOG_OF}{}", self.keys.len())
+    fn which(&self, id: usize) -> String {
+        format!("{DEBUG_KEY}{id}{LOG_OF}{}", self.keys.len())
     }
 }
 
@@ -298,6 +359,10 @@ pub struct Service {
     providers: Vec<Provider>,
     agent: ureq::Agent,
     order: Order,
+    block_time: Duration,
+    /// How often a provider said that too much was asked at once. One count
+    /// for the whole service.
+    concurrency_limits: AtomicU64,
 }
 
 impl Service {
@@ -315,6 +380,8 @@ impl Service {
             providers,
             agent,
             order: Order::Random,
+            block_time: BLOCK_TIME,
+            concurrency_limits: AtomicU64::new(NO_COUNT),
         })
     }
 
@@ -325,9 +392,23 @@ impl Service {
         self
     }
 
+    /// The same, with a blocked key coming back after `block_time`. For
+    /// tests.
+    #[cfg(feature = "test-support")]
+    pub fn with_block_time(mut self, block_time: Duration) -> Self {
+        self.block_time = block_time;
+        self
+    }
+
     /// The providers the service passes requests on to.
     pub fn providers(&self) -> &[Provider] {
         &self.providers
+    }
+
+    /// How often a provider said that too much was asked at once, since the
+    /// service started.
+    pub fn concurrency_limits(&self) -> u64 {
+        self.concurrency_limits.load(Ordering::Relaxed)
     }
 
     /// The provider a request's model names, and the model without the
@@ -379,17 +460,20 @@ fn hold(configured: ProviderConfig, held: &[Provider]) -> Result<Provider, Strin
         return Err(format!("{provider} {CTX_NO_KEYS}"));
     }
     let url = url::Url::parse(&url).map_err(|_| format!("{provider}: {url} {CTX_URL}"))?;
+    let count = keys.len();
     let held = keys
         .into_iter()
         .map(|value| Key {
             value,
-            refused: Mutex::new(None),
+            invalid: AtomicBool::new(false),
         })
         .collect();
     Ok(Provider {
         name: provider,
         url,
         keys: held,
+        active: Mutex::new((0..count).collect()),
+        blocked: Mutex::new(Vec::new()),
     })
 }
 
@@ -402,8 +486,16 @@ impl fmt::Debug for Service {
     }
 }
 
-/// Answer every request that reaches `listener`, for as long as it lives.
+/// Answer every request that reaches `listener`, for as long as it lives —
+/// and, every block time, bring every blocked key back.
 pub fn serve(listener: TcpListener, service: Arc<Service>) {
+    let flushing = Arc::clone(&service);
+    let _flusher = thread::spawn(move || loop {
+        thread::sleep(flushing.block_time);
+        for provider in flushing.providers() {
+            provider.release();
+        }
+    });
     // the parameters are spelled out: through `Arc::new`, a closure is not
     // told what signature it is meant to have
     http::serve(
@@ -449,137 +541,262 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
         return refused_locally(request, reply, INTERNAL_ERROR, CTX_RESERIALIZE);
     };
 
-    let mut last_refusal: Option<Refusal> = None;
-    for index in provider.order(&service.order) {
-        let which = provider.which(index);
-        let name = provider.name.as_str();
-        let mut ask = service.agent.post(target.as_str()).set(
-            HEADER_AUTHORIZATION,
-            &format!("{AUTHORIZATION_SCHEME}{}", provider.keys[index].value),
-        );
-        for name in [HEADER_CONTENT_TYPE, HEADER_ACCEPT] {
-            if let Some(value) = request.header(name) {
-                ask = ask.set(name, value);
-            }
-        }
-        match ask.send_bytes(&bytes) {
-            Ok(response) => {
-                provider.note(index, false);
-                let status = response.status();
-                // only the content type is passed on: the body arrives as
-                // this client decodes it, not as the provider encoded it
-                let content_type = response.content_type();
-                let content_type = (!content_type.is_empty()).then_some(content_type.to_string());
-                passed(method, path, &which, status);
-                if reply.start(status, content_type.as_deref()).is_err() {
-                    return;
-                }
-                let _ = reply.pipe(&mut response.into_reader());
+    let name = provider.name.as_str();
+    // what this request has seen the provider refuse so far
+    let mut seen: Option<Refusal> = None;
+    'keys: loop {
+        let ids = provider.active(&service.order);
+        if ids.is_empty() {
+            // A blocked key comes back; a key shown to be no good never does.
+            if provider.blocked_count() == NO_KEY {
+                let _ = last_refusal_for(reply, method, path, name, seen.take());
                 return;
             }
-            Err(ureq::Error::Status(status, response)) => {
-                let content_type = response.content_type();
-                let content_type = (!content_type.is_empty()).then_some(content_type.to_string());
-                let text = response.into_string().unwrap_or_default();
-                let refused = status == TOO_MANY_REQUESTS
-                    || status == UNAUTHORIZED
-                    || status == FORBIDDEN
-                    || is_rate_limit(&text);
-                passed(method, path, &which, status);
-                if !refused {
-                    let _ = reply.start(status, content_type.as_deref());
-                    let _ = reply.write(text.as_bytes());
+            eprintln!("{LOG_PREFIX}{name}: {LOG_WAITING}");
+            if give_up(reply, method, path) {
+                return;
+            }
+            thread::sleep(WAIT_SLICE);
+            continue 'keys;
+        }
+        let mut only_concurrency = true;
+        for id in ids {
+            let which = provider.which(id);
+            let mut ask = service.agent.post(target.as_str()).set(
+                HEADER_AUTHORIZATION,
+                &format!("{AUTHORIZATION_SCHEME}{}", provider.keys[id].value),
+            );
+            for header in [HEADER_CONTENT_TYPE, HEADER_ACCEPT] {
+                if let Some(value) = request.header(header) {
+                    ask = ask.set(header, value);
+                }
+            }
+            match ask.send_bytes(&bytes) {
+                Ok(response) => {
+                    let status = response.status();
+                    // only the content type is passed on: the body arrives as
+                    // this client decodes it, not as the provider encoded it
+                    let content_type = response.content_type();
+                    let content_type =
+                        (!content_type.is_empty()).then_some(content_type.to_string());
+                    passed(method, path, &which, status);
+                    if reply.start(status, content_type.as_deref()).is_err() {
+                        return;
+                    }
+                    let _ = reply.pipe(&mut response.into_reader());
                     return;
                 }
-                eprintln!("{LOG_PREFIX}{name}: {LOG_REFUSED}");
-                provider.note(index, true);
-                last_refusal = Some(Refusal {
-                    status,
-                    content_type,
-                    body: text,
-                });
+                Err(ureq::Error::Status(status, response)) => {
+                    let content_type = response.content_type();
+                    let content_type =
+                        (!content_type.is_empty()).then_some(content_type.to_string());
+                    let text = response.into_string().unwrap_or_default();
+                    passed(method, path, &which, status);
+                    let refusal = Refusal {
+                        status,
+                        content_type,
+                        body: text,
+                    };
+                    match verdict(status, &refusal.body) {
+                        // the request's fault, not the key's: passed on as it is
+                        Verdict::NotAboutTheKey => {
+                            let _ = reply.start(status, refusal.content_type.as_deref());
+                            let _ = reply.write(refusal.body.as_bytes());
+                            return;
+                        }
+                        Verdict::Invalid => {
+                            eprintln!("{LOG_PREFIX}{LOG_INVALID} {name}, {which}");
+                            provider.retire(id);
+                            only_concurrency = false;
+                            seen = Some(refusal);
+                        }
+                        Verdict::TooConcurrent => {
+                            // counted, and nothing else: a later request tries this key again
+                            let count = service
+                                .concurrency_limits
+                                .fetch_add(ONE_MORE, Ordering::Relaxed)
+                                + ONE_MORE;
+                            eprintln!(
+                                "{LOG_PREFIX}{name}, {which}: {LOG_TOO_CONCURRENT}{LOG_FOR}{count}"
+                            );
+                            seen = Some(refusal);
+                        }
+                        Verdict::Spent => {
+                            let block_time = service.block_time;
+                            eprintln!(
+                                "{LOG_PREFIX}{name}, {which}: {LOG_BLOCKED}{LOG_FOR}{block_time:?}"
+                            );
+                            provider.block(id);
+                            only_concurrency = false;
+                            seen = Some(refusal);
+                        }
+                    }
+                }
+                Err(e) => {
+                    passed(method, path, &which, BAD_GATEWAY);
+                    let _ = reply.start(BAD_GATEWAY, Some(PLAIN_TEXT_TYPE));
+                    let _ = reply.write(format!("{CTX_UNREACHABLE}: {e}").as_bytes());
+                    return;
+                }
             }
+        }
+        if only_concurrency {
+            // Too much was asked at once, and nothing else: the refusal goes
+            // on, and a later request tries its luck again.
+            if let Some(refusal) = seen {
+                passed(method, path, LOG_EVERY_KEY, refusal.status);
+                let _ = reply.start(refusal.status, refusal.content_type.as_deref());
+                let _ = reply.write(refusal.body.as_bytes());
+            }
+            return;
+        }
+        // Keys were blocked or retired: wait a moment, then try what is left.
+        if give_up(reply, method, path) {
+            return;
+        }
+        thread::sleep(WAIT_SLICE);
+    }
+    /// What became of the provider's keys, for a request that found none to
+    /// use: the refusal this request saw goes on if there was one; else the
+    /// service says of what it knows — every key was shown to be no good.
+    fn last_refusal_for(
+        reply: &mut http::Reply,
+        method: &str,
+        path: &str,
+        name: &str,
+        seen: Option<Refusal>,
+    ) -> io::Result<()> {
+        match seen {
+            Some(refusal) => {
+                passed(method, path, LOG_EVERY_KEY, refusal.status);
+                reply.start(refusal.status, refusal.content_type.as_deref())?;
+                reply.write(refusal.body.as_bytes())
+            }
+            None => {
+                passed(method, path, LOG_EVERY_KEY, SERVICE_UNAVAILABLE);
+                eprintln!("{LOG_PREFIX}{LOG_INVALID} {name}: {CTX_NO_KEY_LEFT}");
+                reply.start(SERVICE_UNAVAILABLE, Some(JSON_TYPE))?;
+                let mut error = serde_json::Map::new();
+                let _ = error.insert(
+                    FIELD_ERROR.to_string(),
+                    Value::String(format!("{name}: {CTX_NO_KEY_LEFT}")),
+                );
+                reply.write(serde_json::to_vec(&error).unwrap_or_default().as_slice())
+            }
+        }
+    }
+
+    /// Whether the client gave up — its connection closed — and, if so, say so.
+    fn give_up(reply: &mut http::Reply, method: &str, path: &str) -> bool {
+        match reply.client_gone() {
+            Ok(true) => {
+                eprintln!("{LOG_PREFIX}{method} {path}: {LOG_CLIENT_GONE}");
+                true
+            }
+            Ok(false) => false,
             Err(e) => {
-                passed(method, path, &which, BAD_GATEWAY);
-                let _ = reply.start(BAD_GATEWAY, Some(PLAIN_TEXT_TYPE));
-                let _ = reply.write(format!("{CTX_UNREACHABLE}: {e}").as_bytes());
-                return;
+                eprintln!("{LOG_PREFIX}{method} {path}: {LOG_CLIENT_GONE} ({e})");
+                true
             }
         }
     }
-    // every key was refused: the last refusal goes on
-    if let Some(Refusal {
-        status,
-        content_type,
-        body,
-    }) = last_refusal
-    {
-        passed(method, path, LOG_EVERY_KEY, status);
-        let _ = reply.start(status, content_type.as_deref());
-        let _ = reply.write(body.as_bytes());
+
+    /// How much one more concurrency limit adds to the count.
+    const ONE_MORE: u64 = 1;
+    const NO_KEY: usize = 0;
+
+    /// What the provider said of a key.
+    enum Verdict {
+        /// Nothing about the key: the request itself was refused.
+        NotAboutTheKey,
+        /// The key is no good, and will not become good.
+        Invalid,
+        /// Too much was asked at once. The key is fine; it is only counted.
+        TooConcurrent,
+        /// Used too much in a window, or out of budget: the key is blocked for a
+        /// while.
+        Spent,
     }
-}
 
-/// Answer from the service itself, in plain text: the request was not one
-/// the service could pass on.
-fn refused_locally(
-    request: http::Request,
-    reply: &mut http::Reply,
-    status: u16,
-    why: &'static str,
-) {
-    passed(
-        request.method.as_str(),
-        request.path.as_str(),
-        LOG_NO_PROVIDER,
-        status,
-    );
-    let _ = reply.start(status, Some(PLAIN_TEXT_TYPE));
-    let _ = reply.write(why.as_bytes());
-}
-
-/// Answer that no provider is named, in JSON: the way an LLM says what is
-/// wrong with a request.
-fn not_found(request: http::Request, reply: &mut http::Reply, what: String) {
-    passed(
-        request.method.as_str(),
-        request.path.as_str(),
-        LOG_NO_PROVIDER,
-        NOT_FOUND,
-    );
-    let mut error = serde_json::Map::new();
-    let _ = error.insert(FIELD_ERROR.to_string(), Value::String(what));
-    let _ = reply.start(NOT_FOUND, Some(JSON_TYPE));
-    let _ = reply.write(serde_json::to_vec(&error).unwrap_or_default().as_slice());
-}
-
-/// One line about a request, for whoever runs the service: what came, and
-/// what went back. Never a body, never a key.
-fn passed(method: &str, path: &str, who: &str, status: u16) {
-    eprintln!("{LOG_PREFIX}{method} {path}{LOG_ARROW}{who}{LOG_ARROW}{status}");
-}
-
-/// Where a provider's base URL and a request's path meet.
-fn target(upstream: &url::Url, path: &str) -> Option<url::Url> {
-    let mut parts = path.split(QUERY_MARKER);
-    let path = parts.next()?;
-    if !path.starts_with(PATH_SEPARATOR) {
-        return None;
+    /// What a refusal says of the key it was made with.
+    fn verdict(status: u16, text: &str) -> Verdict {
+        if status == UNAUTHORIZED || status == FORBIDDEN {
+            return Verdict::Invalid;
+        }
+        if status != TOO_MANY_REQUESTS && !is_rate_limit(text) {
+            return Verdict::NotAboutTheKey;
+        }
+        match code_in(text) {
+            Some(code) if CONCURRENCY_CODES.contains(&code.as_str()) => Verdict::TooConcurrent,
+            _ => Verdict::Spent,
+        }
     }
-    let mut target = upstream.clone();
-    let _ = target.path_segments_mut().ok()?.pop_if_empty().extend(
-        path.split(PATH_SEPARATOR)
-            .filter(|segment| !segment.is_empty()),
-    );
-    if let Some(query) = parts.next() {
-        target.set_query(Some(query));
-    }
-    Some(target)
-}
 
-/// The numbers below `len`, in a random order.
-fn shuffled(len: usize) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..len).collect();
-    fastrand::shuffle(&mut order);
-    order
+    /// The provider's own code in the body of an error, when it has one:
+    /// `{"error":{"code":"1302", …}}`.
+    fn code_in(text: &str) -> Option<String> {
+        let body: Value = serde_json::from_str(text).ok()?;
+        let code = body.get(FIELD_ERROR)?.get(FIELD_CODE)?;
+        Some(match code {
+            Value::String(code) => code.clone(),
+            number => number.to_string(),
+        })
+    }
+
+    /// Answer from the service itself, in plain text: the request was not one
+    /// the service could pass on.
+    fn refused_locally(
+        request: http::Request,
+        reply: &mut http::Reply,
+        status: u16,
+        why: &'static str,
+    ) {
+        passed(
+            request.method.as_str(),
+            request.path.as_str(),
+            LOG_NO_PROVIDER,
+            status,
+        );
+        let _ = reply.start(status, Some(PLAIN_TEXT_TYPE));
+        let _ = reply.write(why.as_bytes());
+    }
+
+    /// Answer that no provider is named, in JSON: the way an LLM says what is
+    /// wrong with a request.
+    fn not_found(request: http::Request, reply: &mut http::Reply, what: String) {
+        passed(
+            request.method.as_str(),
+            request.path.as_str(),
+            LOG_NO_PROVIDER,
+            NOT_FOUND,
+        );
+        let mut error = serde_json::Map::new();
+        let _ = error.insert(FIELD_ERROR.to_string(), Value::String(what));
+        let _ = reply.start(NOT_FOUND, Some(JSON_TYPE));
+        let _ = reply.write(serde_json::to_vec(&error).unwrap_or_default().as_slice());
+    }
+
+    /// One line about a request, for whoever runs the service: what came, and
+    /// what went back. Never a body, never a key.
+    fn passed(method: &str, path: &str, who: &str, status: u16) {
+        eprintln!("{LOG_PREFIX}{method} {path}{LOG_ARROW}{who}{LOG_ARROW}{status}");
+    }
+
+    /// Where a provider's base URL and a request's path meet.
+    fn target(upstream: &url::Url, path: &str) -> Option<url::Url> {
+        let mut parts = path.split(QUERY_MARKER);
+        let path = parts.next()?;
+        if !path.starts_with(PATH_SEPARATOR) {
+            return None;
+        }
+        let mut target = upstream.clone();
+        let _ = target.path_segments_mut().ok()?.pop_if_empty().extend(
+            path.split(PATH_SEPARATOR)
+                .filter(|segment| !segment.is_empty()),
+        );
+        if let Some(query) = parts.next() {
+            target.set_query(Some(query));
+        }
+        Some(target)
+    }
 }
