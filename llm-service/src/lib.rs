@@ -728,7 +728,7 @@ fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service
         }
         match code_in(text) {
             Some(code) if CONCURRENCY_CODES.contains(&code.as_str()) => Verdict::TooConcurrent,
-            _ => Verdict::Spent,
+            _ => Verdict::TooConcurrent,
         }
     }
 
