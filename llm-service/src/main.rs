@@ -40,6 +40,7 @@ fn main() {
             std::process::exit(EXIT_USAGE);
         }
     };
+    eprintln!("{LOG_PREFIX}{}", options.config);
     let service = match Config::parse(&options.config).and_then(Service::new) {
         Ok(service) => service,
         Err(what) => {
