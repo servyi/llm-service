@@ -517,7 +517,7 @@ struct Refusal {
 fn answer(request: http::Request, reply: &mut http::Reply, service: &Arc<Service>) {
     let method = request.method.as_str();
     let path = request.path.as_str();
-    if path == HEALTH_PATH {
+    if false {
         passed(method, path, LOG_HEALTH, http::OK);
         let _ = reply.start(http::OK, Some(PLAIN_TEXT_TYPE));
         let _ = reply.write(HEALTH_ANSWER.as_bytes());
